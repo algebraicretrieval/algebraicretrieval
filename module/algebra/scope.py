@@ -57,4 +57,16 @@ class Ctx:
 
     def __post_init__(self):
         if self.id_to_idx is None:
-            self.id_to_idx = {x: i for i, x in enumerate(self.ids)}
+            self.id_to_idx = _host_index(self.db, self.ids) or {x: i for i, x in enumerate(self.ids)}
+
+
+def _host_index(db, ids):
+    """The serving host's id index when `ids` is its warm cache's own list, else None."""
+    try:
+        from flex.retrieve.vec_ops import warm_cache_for
+        warm = warm_cache_for(db)
+    except Exception:
+        return None
+    if warm is not None and warm.ids is ids:
+        return getattr(warm, "_id_to_idx", None)
+    return None

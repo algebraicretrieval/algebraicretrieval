@@ -18,3 +18,4 @@ Public software snapshot under active paper preparation.
 - composed-score cutoff coverage and normalization/tie-break/zero-fill mutation detection;
 - score-unit enforcement for commensurable `+` and deterministic `score DESC, id ASC` selection;
 - hard rejection of legacy mask multiplication, implicit heterogeneous `+` fusion, and multiplication-spelled rescore/selection.
+- inside a serving flex process, programs read the vectors, timestamps and text lengths the service already holds instead of loading a private copy, and row tests in a mask run only on rows that pass its indexed predicates.

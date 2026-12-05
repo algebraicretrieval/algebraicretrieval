@@ -29,6 +29,13 @@ _TS_CACHE: dict = {}
 
 def _timestamps(db, ids):
     """Epoch-second array aligned with `ids` (0 where missing). Memoized per cell."""
+    try:
+        from flex.retrieve.vec_ops import warm_cache_for
+        warm = warm_cache_for(db)
+        if warm is not None and warm.ids is ids and warm.timestamps is not None:
+            return np.nan_to_num(np.asarray(warm.timestamps, dtype=np.float64), nan=0.0)
+    except Exception:
+        pass
     path = None
     for r in db.execute("PRAGMA database_list").fetchall():
         if r[1] == "main":

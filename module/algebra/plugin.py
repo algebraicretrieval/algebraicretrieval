@@ -416,6 +416,13 @@ def register_query_materializers():
     # Reversible: unset the env + restart.
     if not os.environ.get("FLEX_ALGEBRA"):
         return []
+    # A program scores against the cell's vectors, so the host warms and
+    # refreshes its cache for an algebra query as it does for vec_ops().
+    try:
+        from flex.retrieve.vec_ops import declare_vector_form
+        declare_vector_form("algebra")
+    except ImportError:
+        pass
     # Also claim here for hosts that enable the module after initial import.
     _claim_query_prefix()
     return [algebra_materializer]

@@ -71,7 +71,19 @@ def cell_engine_from_db(db):
             path = row[2]
             break
 
-    if path and path in _db_cache:
+    # Inside a serving process the host already holds this database's warm,
+    # refreshed matrix. Score against that one: a private load here would run on
+    # the query thread, duplicate the vectors, and never see a refresh.
+    warm = None
+    try:
+        from flex.retrieve.vec_ops import warm_cache_for
+        warm = warm_cache_for(db)
+    except ImportError:
+        pass
+
+    if warm is not None:
+        E, ids = warm.matrix, warm.ids
+    elif path and path in _db_cache:
         E, ids = _db_cache[path]
     else:
         from flex.retrieve.embeddings import _serve_dim
