@@ -157,6 +157,8 @@ def algebra_materializer(db, sql: str) -> str:
                 if store is not None:
                     E, ids = None, []
                 else:
+                    # No sqlite-vec on this connection: the module's own NumPy
+                    # reference runtime (standalone use, outside the engine).
                     embed_fn, E, ids = eng.cell_engine_from_db(db)
             sig_map = {}
             try:

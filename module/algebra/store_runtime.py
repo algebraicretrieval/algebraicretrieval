@@ -58,15 +58,38 @@ class StoreRuntime:
 
     @classmethod
     def open(cls, db, embed_fn):
-        """A runtime when the connection carries sqlite-vec and the store, else None."""
+        """A runtime when the connection carries sqlite-vec: over the store's table
+        for this database when it has one, else over the database's own embeddings."""
         try:
-            if not any(r[1] == SCHEMA for r in db.execute("PRAGMA database_list")):
-                return None
             db.execute("SELECT vec_version()").fetchone()
-            table = _table_for(db)
         except Exception:
             return None
-        return cls(db, table, embed_fn) if table else None
+        table = None
+        try:
+            if any(r[1] == SCHEMA for r in db.execute("PRAGMA database_list")):
+                table = _table_for(db)
+        except Exception:
+            table = None
+        if table:
+            return cls(db, table, embed_fn)
+        if "_raw_chunks" not in _main_tables(db):
+            return None
+        return cls.own(db, embed_fn)
+
+    @classmethod
+    def own(cls, db, embed_fn):
+        """Scores from the database's own _raw_chunks embeddings, sliced and normalised per row."""
+        self = cls.__new__(cls)
+        self.db, self.table, self.embed_fn = db, None, embed_fn
+        self.tables = _main_tables(db)
+        d = int(np.asarray(embed_fn("dimension probe")).shape[-1])
+        self.vectors_rel = (f"(SELECT id, vec_normalize(vec_slice(embedding, 0, {d})) AS v FROM main._raw_chunks "
+                            f"WHERE embedding IS NOT NULL AND length(embedding) >= {4 * d})")
+        self.parts = {"codes": None, "fresh": None, "times": None,
+                      "windows": (f"(SELECT chunk_id AS id, window_index AS w, vec_normalize(vec_slice(embedding, 0, {d})) AS v "
+                                  f"FROM main._raw_chunk_windows WHERE length(embedding) >= {4 * d})"
+                                  if "_raw_chunk_windows" in self.tables else None)}
+        return self
 
     # -- statements --------------------------------------------------------
 
