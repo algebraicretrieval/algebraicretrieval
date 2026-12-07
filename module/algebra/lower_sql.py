@@ -19,6 +19,12 @@ unit-length vectors at the serving width.
 Rows in hidden sessions (a source with no visible row in
 _coding_agent_source_visibility) are never scored, as on the engine's path.
 
+A chunk embedded in more than one window scores each query term by its best
+window, as the engine scores a plain query; a chunk without windows uses its
+pooled vector. Rows embedded since the store's generation are read from the
+source and replace their stale store rows, so a statement sees every embedded
+row and no deleted one.
+
 A plain nearest-neighbour program (one unbent query term, no mask, no weight,
 no selector) over a source that has int8 codes beside its vectors reads the
 codes first: it scores a small pool exactly to learn the k-th distance, then
@@ -57,12 +63,65 @@ CODE_POOL = 200
 
 class Lowering:
     def __init__(self, vectors: str, tables: set[str], chunks: str = "_raw_chunks",
-                 codes: tuple[str, str] | None = None):
+                 codes: tuple[str, str] | None = None, windows: str | None = None,
+                 fresh: tuple[str, str] | None = None):
         self.vectors = vectors
         self.tables = tables
         self.chunks = chunks
-        self.codes = codes          # (ids relation (n, id), codes relation (n, q)) or None
+        self.codes = codes          # (ids relation (n, id[, rid]), codes relation (n, q)) or None
+        self.windows = windows      # relation (id, w, v): a windowed chunk scores as its best window
+        self.fresh = fresh          # (ids relation (n, id, rid), store generation as SQL) or None
         self.counter = 0
+        self.prelude: list[str] = []
+        if fresh:
+            ids, since = fresh
+            self.prelude.append(f"alg_ch AS MATERIALIZED (SELECT rid FROM _vector_changes "
+                                f"WHERE relation = '{chunks}' AND generation > ({since}))")
+            self.prelude.append(f"alg_stale AS MATERIALIZED (SELECT id FROM {ids} WHERE rid IN (SELECT rid FROM alg_ch) "
+                                f"UNION SELECT c.id FROM {chunks} AS c WHERE c.rowid IN (SELECT rid FROM alg_ch))")
+        if windows:
+            self.prelude.append(f"alg_wid AS MATERIALIZED (SELECT DISTINCT id FROM {windows})")
+
+    # -- the rows a score reads ----------------------------------------------
+
+    def tail(self, alias: str = "c") -> str:
+        """Rows embedded since the store's generation, read from the source, at serving width."""
+        return (f"SELECT {alias}.id AS id, vec_normalize(vec_slice({alias}.embedding, 0, {DIMENSIONS})) AS v "
+                f"FROM {self.chunks} AS {alias} WHERE {alias}.rowid IN (SELECT rid FROM alg_ch) "
+                f"AND {alias}.embedding IS NOT NULL")
+
+    def current(self, alias: str) -> str:
+        """Conditions on a store row alias: not superseded by a fresh row."""
+        return f"{alias}.id NOT IN (SELECT id FROM alg_stale)" if self.fresh else ""
+
+    def rows(self, mask_cte: str | None) -> str:
+        """(id, v) rows to score, restricted to mask_cte when given. A windowed id
+        contributes one row per window instead of its pooled vector."""
+        def where(*conds):
+            conds = [c for c in conds if c]
+            return (" WHERE " + " AND ".join(conds)) if conds else ""
+        join = f"{mask_cte} JOIN " if mask_cte else ""
+        on = f" ON x.id = {mask_cte}.id" if mask_cte else ""
+        pooled_excl = "x.id NOT IN (SELECT id FROM alg_wid)" if self.windows else ""
+        parts = [f"SELECT x.id AS id, x.v AS v FROM {join}{self.vectors} AS x{on}{where(self.current('x'), pooled_excl)}"]
+        if self.windows:
+            parts.append(f"SELECT x.id AS id, x.v AS v FROM {join}{self.windows} AS x{on}{where(self.current('x'))}")
+        if self.fresh:
+            mask_tail = f" AND c.id IN (SELECT id FROM {mask_cte})" if mask_cte else ""
+            parts.append(self.tail() + mask_tail)
+        return " UNION ALL ".join(parts)
+
+    def vector_of(self, id_sql: str) -> str:
+        """The current pooled vector of one id (fresh row first, then the store)."""
+        lookups = []
+        if self.fresh:
+            lookups.append(f"(SELECT vec_normalize(vec_slice(c.embedding, 0, {DIMENSIONS})) FROM {self.chunks} AS c "
+                           f"WHERE c.id = {id_sql} AND c.rowid IN (SELECT rid FROM alg_ch) AND c.embedding IS NOT NULL)")
+            lookups.append(f"(SELECT s.v FROM {self.vectors} AS s WHERE s.id = {id_sql} "
+                           f"AND s.id NOT IN (SELECT id FROM alg_stale))")
+        else:
+            lookups.append(f"(SELECT s.v FROM {self.vectors} AS s WHERE s.id = {id_sql})")
+        return lookups[0] if len(lookups) == 1 else "coalesce(" + ", ".join(lookups) + ")"
 
     def hidden(self) -> str | None:
         """Ids of chunks in hidden sessions, or None when the database has no policy."""
@@ -162,7 +221,7 @@ class Lowering:
         members, fold = self.name("members"), self.name("fold")
         return (
             f"(WITH RECURSIVE {members}(n, v) AS MATERIALIZED ("
-            f"SELECT row_number() OVER (), x.v FROM ({ids}) AS i JOIN {self.vectors} AS x ON x.id = i.id), "
+            f"SELECT row_number() OVER (), v FROM (SELECT {self.vector_of('i.id')} AS v FROM ({ids}) AS i) WHERE v IS NOT NULL), "
             f"{fold}(n, acc) AS (SELECT n, v FROM {members} WHERE n = 1 "
             f"UNION ALL SELECT s.n, vec_add(f.acc, s.v) FROM {fold} AS f JOIN {members} AS s ON s.n = f.n + 1) "
             f"SELECT vec_normalize(acc) FROM {fold} ORDER BY n DESC LIMIT 1)"
@@ -189,19 +248,26 @@ class Lowering:
         arithmetic = " + ".join(f"({coef!r}) * (1 - d{i} * d{i} / 2)" for i, (coef, _) in enumerate(terms))
         ctes = [f"{q} AS MATERIALIZED (SELECT {vectors})"]
         mask = self.mask(expr.mask)
+        m = None
         if mask:
             m = self.name("m")
             ctes.append(f"{m} AS MATERIALIZED ({mask})")
-            source = f"{m} JOIN {self.vectors} AS x ON x.id = {m}.id"
-        else:
-            source = f"{self.vectors} AS x"
         hidden, where = self.hidden(), ""
         if hidden:
             h = self.name("h")
             ctes.append(f"{h} AS MATERIALIZED ({hidden})")
             where = f" WHERE x.id NOT IN (SELECT id FROM {h})"
+        if not self.windows and not self.fresh:
+            source = f"{m} JOIN {self.vectors} AS x ON x.id = {m}.id" if m else f"{self.vectors} AS x"
+        else:
+            source = f"({self.rows(m)}) AS x"
         ctes.append(f"{d} AS (SELECT x.id AS id, {distances} FROM {source}, {q}{where})")
-        ctes.append(f"{s} AS (SELECT id, {arithmetic} AS score FROM {d})")
+        if self.windows:
+            # Each query term takes the chunk's best window (its pooled vector when it has none).
+            per_term = " + ".join(f"({coef!r}) * max(1 - d{i} * d{i} / 2)" for i, (coef, _) in enumerate(terms))
+            ctes.append(f"{s} AS (SELECT id, {per_term} AS score FROM {d} GROUP BY id)")
+        else:
+            ctes.append(f"{s} AS (SELECT id, {arithmetic} AS score FROM {d})")
         return self.post(ctes, s, expr.weights, expr.selectors)
 
     def post(self, ctes: list[str], last: str, weights, selectors) -> tuple[list[str], str]:
@@ -250,30 +316,47 @@ class Lowering:
         return terms[0]
 
     def coded(self, coef: float, term, n: int) -> str:
-        """Bound-and-rescore over the int8 codes; equal to the full scan."""
+        """Bound-and-rescore over the int8 codes; equal to the full scan.
+
+        The pool that sets the bound holds only rows whose true score is their
+        pooled vector's: current store rows without windows. Windowed ids and
+        rows embedded since the store's generation are always scored exactly.
+        """
         ids, codes = self.codes
         q, c, seed, cand = self.name("q"), self.name("codes"), self.name("seed"), self.name("cand")
         ctes = [f"{q} AS MATERIALIZED (SELECT v, vec_quantize_int8(vec_add(v, v), 'unit') AS b "
                 f"FROM (SELECT {self.primitive(term)} AS v))"]
-        condition = self.visible_row("m")
-        visible = f" WHERE {condition}" if condition else ""
+        visible = self.visible_row("x")
+        plain_row = " AND ".join(c_ for c_ in (visible, self.current("x"),
+                                              "x.id NOT IN (SELECT id FROM alg_wid)" if self.windows else "") if c_)
+        plain_where = f" WHERE {plain_row}" if plain_row else ""
         pool = max(CODE_POOL, 4 * n)
         ctes.append(f"{c} AS MATERIALIZED (SELECT k.n AS n, vec_distance_l2(vec_int8(k.q), vec_int8({q}.b)) / 255.0 AS d8 "
                     f"FROM {codes} AS k, {q})")
         ctes.append(f"{seed} AS MATERIALIZED (SELECT vec_distance_l2(x.v, {q}.v) AS d "
                     f"FROM (SELECT n FROM {c} ORDER BY d8 LIMIT {pool}) AS a "
-                    f"CROSS JOIN {ids} AS m ON m.n = a.n CROSS JOIN {self.vectors} AS x ON x.id = m.id, {q}{visible} "
+                    f"CROSS JOIN {ids} AS m ON m.n = a.n CROSS JOIN {self.vectors} AS x ON x.id = m.id, {q}{plain_where} "
                     f"ORDER BY d LIMIT {n})")
         ctes.append(f"{cand} AS MATERIALIZED (SELECT n FROM {c} WHERE "
                     f"(SELECT count(*) FROM {seed}) < {n} "
                     f"OR d8 <= (SELECT max(d) FROM {seed}) + 32 / 255.0 "
                     f"OR (SELECT instr(b, x'7f') OR instr(b, x'80') FROM {q}))")
-        score = f"({coef!r}) * (1 - vec_distance_l2(x.v, {q}.v) * vec_distance_l2(x.v, {q}.v) / 2)"
+        parts = [f"SELECT x.id AS id, x.v AS v FROM {cand} CROSS JOIN {ids} AS m ON m.n = {cand}.n "
+                 f"CROSS JOIN {self.vectors} AS x ON x.id = m.id{plain_where}"]
+        extra_visible = f" WHERE {visible}" if visible else ""
+        if self.windows:
+            cond = " AND ".join(c_ for c_ in (visible, self.current("x")) if c_)
+            parts.append(f"SELECT x.id AS id, x.v AS v FROM {self.windows} AS x" + (f" WHERE {cond}" if cond else ""))
+        if self.fresh:
+            tail_visible = self.visible_row("c")
+            parts.append(self.tail() + (f" AND {tail_visible}" if tail_visible else ""))
+        score = f"({coef!r}) * (1 - vec_distance_l2(r.v, {q}.v) * vec_distance_l2(r.v, {q}.v) / 2)"
+        scored = f"SELECT r.id AS id, {score} AS score FROM ({' UNION ALL '.join(parts)}) AS r, {q}"
+        if len(parts) > 1:
+            scored = f"SELECT id, max(score) AS score FROM ({scored}) GROUP BY id"
         body = (f"SELECT row_number() OVER (ORDER BY score DESC, id ASC) AS ord, id, score FROM ("
-                f"SELECT x.id AS id, {score} AS score FROM {cand} "
-                f"CROSS JOIN {ids} AS m ON m.n = {cand}.n CROSS JOIN {self.vectors} AS x ON x.id = m.id, {q}{visible} "
-                f"ORDER BY score DESC, id ASC LIMIT {n})")
-        return "WITH " + ", ".join(ctes) + " " + body
+                f"SELECT id, score FROM ({scored}) ORDER BY score DESC, id ASC LIMIT {n})")
+        return "WITH " + ", ".join(self.prelude + ctes) + " " + body
 
     def top(self, top: Top) -> str:
         """One SELECT of (ord, id, score) for a selection over a relation."""
@@ -294,17 +377,18 @@ class Lowering:
                 f"JOIN {self.chunks} AS c ON c.id = p.id WHERE c.timestamp > 0 "
                 f"ORDER BY c.timestamp {direction}, p.id ASC LIMIT {n}"
             )
-        return "WITH " + ", ".join(ctes) + " " + body
+        return "WITH " + ", ".join(self.prelude + ctes) + " " + body
 
 
 def compile_program(program: str, *, vectors: str, tables: set[str], chunks: str = "_raw_chunks",
-                    codes: tuple[str, str] | None = None) -> str:
+                    codes: tuple[str, str] | None = None, windows: str | None = None,
+                    fresh: tuple[str, str] | None = None) -> str:
     """The SQL for one program: a SELECT of (ord, id, score)."""
     try:
         tree = parse(program)
     except ParseError as error:
         raise ValueError(f"algebra: {error}") from error
-    return Lowering(vectors, tables, chunks, codes).top(tree)
+    return Lowering(vectors, tables, chunks, codes, windows, fresh).top(tree)
 
 
 OPERATORS = [
