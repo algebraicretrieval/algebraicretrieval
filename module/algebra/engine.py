@@ -111,6 +111,19 @@ def cell_engine_from_db(db):
     return embed_fn, E, ids
 
 
+def query_embedder(db):
+    """The cell's query embedder alone (unit vectors at its serving width); no matrix."""
+    from flex.engine import _query_embedder_for
+    from flex.retrieve.embeddings import _serve_dim, active_model
+
+    embed_query, _ = _query_embedder_for(active_model(db), int(_serve_dim(db) or 256))
+
+    def embed_fn(text: str) -> np.ndarray:
+        return normalize_primitive(embed_query(text))
+
+    return embed_fn
+
+
 def compose(terms, embed_fn) -> np.ndarray:
     """Compose normalized primitives without renormalizing their signed sum."""
     return compose_query((float(coef), embed_fn(text)) for coef, text in terms)

@@ -154,15 +154,18 @@ def surprise_core(seed: Scope, args: dict, ctx: Ctx, beta: float = 0.7) -> Scope
         raise ValueError(f"surprise: no community '{community}' in _enrich_source_graph")
     chunk_rows = _fetch_pairs(
         ctx.db, "SELECT chunk_id FROM _edges_source WHERE source_id IN (%s)", srcs)
-    cidx = [ctx.id_to_idx[c[0]] for c in chunk_rows if c[0] in ctx.id_to_idx]
-    if not cidx:
+    from materializers import candidate_vectors
+    CV, ckeep = candidate_vectors(ctx, [c[0] for c in chunk_rows])
+    if not ckeep:
         raise ValueError(f"surprise: community '{community}' has no embedded chunks")
-    C = ctx.E[np.array(cidx, dtype=np.int64)].mean(axis=0)
+    cidx = ckeep
+    C = CV.mean(axis=0)
     n = np.linalg.norm(C)
     if n:
         C = C / n
-    sidx = np.array([ctx.id_to_idx[i] for i in seed.ids], dtype=np.int64)
-    align = (ctx.E[sidx] @ C.astype(np.float32)).astype(np.float64)
+    SV, skeep = candidate_vectors(ctx, list(seed.ids))
+    align = np.zeros(len(seed.ids), dtype=np.float64)
+    align[skeep] = (SV @ C.astype(np.float32)).astype(np.float64)
     ctx.log.append(f"surprise[numpy]: demote alignment to community '{community}' "
                    f"({len(cidx)} chunks)")
     return Scope(ids=list(seed.ids), scores=seed.scores - beta * align)

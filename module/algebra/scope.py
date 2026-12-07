@@ -54,8 +54,12 @@ class Ctx:
                                   # z of the FINAL result set. The surface reads it (run_records)
                                   # so run_chain's return stays a 2-tuple — consumers unaffected.
     log: list = field(default_factory=list)
+    store: object = None          # StoreRuntime: scores by SQL on sqlite-vec; E is then unused
 
     def __post_init__(self):
+        if self.store is not None:
+            self.id_to_idx = self.id_to_idx or {}
+            return
         if self.id_to_idx is None:
             self.id_to_idx = _host_index(self.db, self.ids) or {x: i for i, x in enumerate(self.ids)}
 

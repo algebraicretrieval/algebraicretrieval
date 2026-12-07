@@ -144,6 +144,7 @@ def algebra_materializer(db, sql: str) -> str:
         # (even on 0 rows) so the rewritten SQL never hits "no such table".
         try:
             planner = _sibling("planner")
+            store = None
             if contract is not None:
                 top = _sibling("math").parse_math(inner, contract.bindings())
                 embed_fn, E, ids = contract.runtime(db)
@@ -151,11 +152,17 @@ def algebra_materializer(db, sql: str) -> str:
                 eng = _sibling("engine"); parse_m = _sibling("parse")
                 normalized = _sibling("math").transpile(inner)
                 top = parse_m.parse(normalized)
-                embed_fn, E, ids = eng.cell_engine_from_db(db)
+                embed_fn = eng.query_embedder(db)
+                store = _sibling("store_runtime").StoreRuntime.open(db, embed_fn)
+                if store is not None:
+                    E, ids = None, []
+                else:
+                    embed_fn, E, ids = eng.cell_engine_from_db(db)
             sig_map = {}
             try:
                 pairs, sig_map = planner.run_records(
-                    top, embed_fn, E, ids, db, contract=contract
+                    top, embed_fn, E, ids, db, contract=contract,
+                    store=(store if contract is None else None)
                 )
             except NotImplementedError:
                 pairs, _log, _mm = _sibling("lower").run(top, embed_fn, E, ids, db)

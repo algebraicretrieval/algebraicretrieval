@@ -64,7 +64,9 @@ CODE_POOL = 200
 class Lowering:
     def __init__(self, vectors: str, tables: set[str], chunks: str = "_raw_chunks",
                  codes: tuple[str, str] | None = None, windows: str | None = None,
-                 fresh: tuple[str, str] | None = None):
+                 fresh: tuple[str, str] | None = None, query_sql=None, times: str | None = None):
+        self.query_sql = query_sql  # text -> SQL for a unit query vector, or None to embed in SQL
+        self.times = times          # relation (id, ts) beside the store, or None to read the source
         self.vectors = vectors
         self.tables = tables
         self.chunks = chunks
@@ -94,17 +96,20 @@ class Lowering:
         """Conditions on a store row alias: not superseded by a fresh row."""
         return f"{alias}.id NOT IN (SELECT id FROM alg_stale)" if self.fresh else ""
 
-    def rows(self, mask_cte: str | None) -> str:
+    def rows(self, mask_cte: str | None, windows: bool = True) -> str:
         """(id, v) rows to score, restricted to mask_cte when given. A windowed id
-        contributes one row per window instead of its pooled vector."""
+        contributes one row per window instead of its pooled vector; windows=False
+        gives only the pooled rows, windows='only' only the window rows."""
         def where(*conds):
             conds = [c for c in conds if c]
             return (" WHERE " + " AND ".join(conds)) if conds else ""
         join = f"{mask_cte} JOIN " if mask_cte else ""
         on = f" ON x.id = {mask_cte}.id" if mask_cte else ""
         pooled_excl = "x.id NOT IN (SELECT id FROM alg_wid)" if self.windows else ""
+        if windows == "only":
+            return f"SELECT x.id AS id, x.v AS v FROM {join}{self.windows} AS x{on}{where(self.current('x'))}"
         parts = [f"SELECT x.id AS id, x.v AS v FROM {join}{self.vectors} AS x{on}{where(self.current('x'), pooled_excl)}"]
-        if self.windows:
+        if self.windows and windows is True:
             parts.append(f"SELECT x.id AS id, x.v AS v FROM {join}{self.windows} AS x{on}{where(self.current('x'))}")
         if self.fresh:
             mask_tail = f" AND c.id IN (SELECT id FROM {mask_cte})" if mask_cte else ""
@@ -163,6 +168,9 @@ class Lowering:
         if kind == "hub":
             return ("SELECT es.chunk_id AS id FROM _edges_source es "
                     "JOIN _enrich_source_graph g ON es.source_id=g.source_id WHERE g.is_hub=1")
+        if kind == "ids":
+            values = ",".join(f"({literal(i)})" for i in p[1]) or "(NULL)"
+            return f"SELECT column1 AS id FROM (VALUES {values})"
         if kind == "repo":
             pattern = literal("%" + str(p[1]) + "%")
             return f"SELECT chunk_id AS id FROM _edges_repo_identity WHERE repo_root LIKE {pattern}"
@@ -229,6 +237,8 @@ class Lowering:
 
     def primitive(self, term) -> str:
         if term.kind == "similar":
+            if self.query_sql is not None:
+                return self.query_sql(str(term.arg))
             text = literal(QUERY_PREFIX + str(term.arg))
             return f"vec_normalize(vec_slice(llm_embed_generate({text}), 0, {DIMENSIONS}))"
         if term.kind == "centroid":
@@ -260,12 +270,15 @@ class Lowering:
         if not self.windows and not self.fresh:
             source = f"{m} JOIN {self.vectors} AS x ON x.id = {m}.id" if m else f"{self.vectors} AS x"
         else:
-            source = f"({self.rows(m)}) AS x"
+            source = f"({self.rows(m, windows=False)}) AS x"
         ctes.append(f"{d} AS (SELECT x.id AS id, {distances} FROM {source}, {q}{where})")
         if self.windows:
-            # Each query term takes the chunk's best window (its pooled vector when it has none).
+            # Each query term takes the chunk's best window; only window rows are grouped.
+            dw = self.name("dw")
+            ctes.append(f"{dw} AS (SELECT x.id AS id, {distances} FROM ({self.rows(m, windows='only')}) AS x, {q}{where})")
             per_term = " + ".join(f"({coef!r}) * max(1 - d{i} * d{i} / 2)" for i, (coef, _) in enumerate(terms))
-            ctes.append(f"{s} AS (SELECT id, {per_term} AS score FROM {d} GROUP BY id)")
+            ctes.append(f"{s} AS (SELECT id, {arithmetic} AS score FROM {d} "
+                        f"UNION ALL SELECT id, {per_term} AS score FROM {dw} GROUP BY id)")
         else:
             ctes.append(f"{s} AS (SELECT id, {arithmetic} AS score FROM {d})")
         return self.post(ctes, s, expr.weights, expr.selectors)
@@ -276,10 +289,19 @@ class Lowering:
                 raise Unsupported(f"weight {weight.kind}() has no SQL form on this backend")
             w = self.name("w")
             days = max(1, int(weight.arg))
+            if self.times:
+                # The store keeps each row's timestamp beside it; a row newer than the
+                # store takes the source's.
+                stamp = (f"CASE WHEN r.id IN (SELECT id FROM alg_stale) THEN "
+                         f"(SELECT s.timestamp FROM {self.chunks} AS s WHERE s.id = r.id) ELSE c.ts END"
+                         if self.fresh else "c.ts")
+                join = f"LEFT JOIN {self.times} AS c ON c.id = r.id"
+            else:
+                stamp, join = "c.timestamp", f"LEFT JOIN {self.chunks} AS c ON c.id = r.id"
             ctes.append(
-                f"{w} AS (SELECT r.id AS id, CASE WHEN c.timestamp > 0 THEN r.score * "
-                f"pow(0.5, max(0.0, (unixepoch() - c.timestamp) / 86400.0) / {days}) ELSE r.score END AS score "
-                f"FROM {last} AS r LEFT JOIN {self.chunks} AS c ON c.id = r.id)"
+                f"{w} AS (SELECT r.id AS id, CASE WHEN ({stamp}) > 0 THEN r.score * "
+                f"pow(0.5, max(0.0, (unixepoch() - ({stamp})) / 86400.0) / {days}) ELSE r.score END AS score "
+                f"FROM {last} AS r {join})"
             )
             last = w
         for selector in selectors:
@@ -380,15 +402,21 @@ class Lowering:
         return "WITH " + ", ".join(self.prelude + ctes) + " " + body
 
 
+def compile_top(top: Top, *, vectors: str, tables: set[str], chunks: str = "_raw_chunks",
+                codes=None, windows=None, fresh=None, query_sql=None, times=None) -> str:
+    """The SQL for an already parsed selection: a SELECT of (ord, id, score)."""
+    return Lowering(vectors, tables, chunks, codes, windows, fresh, query_sql, times).top(top)
+
+
 def compile_program(program: str, *, vectors: str, tables: set[str], chunks: str = "_raw_chunks",
                     codes: tuple[str, str] | None = None, windows: str | None = None,
-                    fresh: tuple[str, str] | None = None) -> str:
+                    fresh: tuple[str, str] | None = None, times: str | None = None) -> str:
     """The SQL for one program: a SELECT of (ord, id, score)."""
     try:
         tree = parse(program)
     except ParseError as error:
         raise ValueError(f"algebra: {error}") from error
-    return Lowering(vectors, tables, chunks, codes, windows, fresh).top(tree)
+    return Lowering(vectors, tables, chunks, codes, windows, fresh, times=times).top(tree)
 
 
 OPERATORS = [

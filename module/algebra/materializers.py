@@ -435,8 +435,9 @@ def keyword_core(text: str, mask_preds, n: int, ctx: Ctx) -> Scope:
         esc = " OR ".join(f'"{w}"' for w in words) or '""'
         rows = db.execute(fts_sql, (esc, limit)).fetchall()
 
+    embedded = (ctx.store.has([r[0] for r in rows]) if ctx.store is not None else ctx.id_to_idx)
     rows = [(r[0], float(r[1])) for r in rows
-            if r[0] in ctx.id_to_idx and (mask_ids is None or r[0] in mask_ids)]
+            if r[0] in embedded and (mask_ids is None or r[0] in mask_ids)]
     if not rows:
         ctx.log.append(f"keyword[fts5]: '{text}' -> 0 hits")
         return Scope(ids=[], scores=np.array([], dtype=np.float64))
@@ -445,6 +446,19 @@ def keyword_core(text: str, mask_preds, n: int, ctx: Ctx) -> Scope:
     norm = (ranks - lo) / (hi - lo) if hi > lo else np.full(len(ranks), 0.5)
     ctx.log.append(f"keyword[fts5]: '{text}' -> {len(rows)} hits (bm25 normalized)")
     return Scope(ids=[r[0] for r in rows], scores=norm)
+
+
+def candidate_vectors(ctx: Ctx, ids):
+    """The unit vectors of candidate ids, as a (len(ids), d) array (rows for ids
+    without a vector are left out, with their positions returned)."""
+    if ctx.store is not None:
+        found = ctx.store.vectors(list(ids))
+        keep = [k for k, i in enumerate(ids) if i in found]
+        V = np.stack([found[ids[k]] for k in keep]) if keep else np.zeros((0, 1), dtype=np.float32)
+        return V, keep
+    keep = [k for k, i in enumerate(ids) if i in ctx.id_to_idx]
+    idx = np.array([ctx.id_to_idx[ids[k]] for k in keep], dtype=np.int64)
+    return ctx.E[idx], keep
 
 
 def mmr_core(scope: Scope, n: int, lam: float, ctx: Ctx) -> Scope:
@@ -457,8 +471,10 @@ def mmr_core(scope: Scope, n: int, lam: float, ctx: Ctx) -> Scope:
     pool_ids = [scope.ids[int(i)] for i in order]
     rel = scope.scores[order].astype(np.float64)
     sig_pool = scope.signal[order] if scope.signal is not None else None
-    idx = np.array([ctx.id_to_idx[i] for i in pool_ids], dtype=np.int64)
-    V = ctx.E[idx]
+    V, keep = candidate_vectors(ctx, pool_ids)
+    pool_ids = [pool_ids[k] for k in keep]
+    rel = rel[keep]
+    sig_pool = sig_pool[keep] if sig_pool is not None else None
     sims = V @ V.T
     m = len(pool_ids)
     rn = (rel - rel.min()) / (rel.max() - rel.min() + 1e-9)
@@ -489,9 +505,12 @@ def dedup_core(scope: Scope, n: int, thresh: float, ctx: Ctx) -> Scope:
     P = min(len(scope.ids), max(n * 40, 500))
     order = stable_top_indices(scope.ids, scope.scores, P)
     kept_idx, kept_vecs = [], []
+    V, keep = candidate_vectors(ctx, [scope.ids[int(o)] for o in order])
+    vec_of = {int(order[k]): V[j] for j, k in enumerate(keep)}
     for o in order:
-        gi = ctx.id_to_idx[scope.ids[int(o)]]
-        v = ctx.E[gi]
+        v = vec_of.get(int(o))
+        if v is None:
+            continue
         if any(float(v @ kv) > thresh for kv in kept_vecs):
             continue
         kept_idx.append(int(o))
@@ -517,9 +536,10 @@ def time_select_core(scope: Scope, n: int, ctx: Ctx, *, ascending: bool) -> Scop
     Scores stay attached (the resolvable-array invariant — this only re-orders)."""
     if not scope.scored:
         raise ValueError("earliest()/latest() needs a scored scope (no scorer upstream)")
-    ts = _timestamps(ctx)
     P = min(len(scope.ids), max(n * 40, 500))
     order = stable_top_indices(scope.ids, scope.scores, P)      # top-P by relevance
+    ts = (ctx.store.timestamps([scope.ids[int(i)] for i in order])
+          if ctx.store is not None else _timestamps(ctx))
     pool = [(int(i), ts.get(scope.ids[int(i)], 0.0)) for i in order]
     pool = [(i, t) for i, t in pool if t > 0]                   # drop null timestamps
     pool.sort(key=(

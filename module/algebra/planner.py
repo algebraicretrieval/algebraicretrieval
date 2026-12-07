@@ -234,6 +234,11 @@ def _run_fuse(node: Fuse, ctx: Ctx, n: int) -> Scope:
 def _run_rescore(node: Rescore, ctx: Ctx, n: int) -> Scope:
     """Re-score a transformed SET by a new query vector (the dream sentence)."""
     setscope = _seed_scope(node.inner, ctx, max(n * 10, 200))
+    if ctx.store is not None:
+        query = _resolve_centroid_tops(node.query, ctx)
+        pairs = ctx.store.score_ids(query, list(setscope.ids))
+        ctx.log.append(f"rescore[sql]: {len(setscope.ids)}-chunk set by new query")
+        return Scope(ids=[i for i, _ in pairs], scores=np.array([s for _, s in pairs], dtype=np.float64))
     q = _resolve_q(node.query, ctx)
     ctx.log.append(f"rescore: {len(setscope.ids)}-chunk set by new query")
     return score_all_core(Scope(ids=setscope.ids, scores=None), q, ctx)
@@ -277,6 +282,51 @@ def _stash_signal(scope, ctx):
         ctx.signal_by_id = {}
 
 
+def _resolve_centroid_tops(expr, ctx: Ctx):
+    """Replace each centroid(top(...)) query term by the ids its inner plan selects,
+    so the statement scores a centroid of known rows (the PRF barrier runs first)."""
+    import dataclasses
+    terms = []
+    for st in expr.terms:
+        qs = []
+        for qt in st.q:
+            if qt.kind == "centroid" and isinstance(qt.arg, Top):
+                ctx.log.append(f"BARRIER: PRF inner plan -> top {qt.arg.n}")
+                ids = [i for i, _ in run_chain(qt.arg, ctx)]
+                qt = dataclasses.replace(qt, arg=ids)
+            qs.append(qt)
+        terms.append(dataclasses.replace(st, q=qs))
+    return dataclasses.replace(expr, terms=terms)
+
+
+def _run_chain_sql(top, ctx: Ctx):
+    """A scored expression on the serving store: one compiled statement, then any
+    MMR/dedup barrier over the pool it selected."""
+    import dataclasses
+    from store_runtime import without_barriers
+    expr = _resolve_centroid_tops(top.expr, ctx)
+    if any(w.kind == "contract" for w in expr.weights) or (
+            expr.mask and any(p[0] == "contract" for p in expr.mask.preds)):
+        raise ValueError("contract masks and weights have no SQL form on the serving store yet")
+    base, after = without_barriers(expr)
+    if not after:
+        pairs = ctx.store.top(dataclasses.replace(top, expr=base))
+        ctx.materializations = 1
+        ctx.signal_by_id = {}
+        ctx.log.append(f"score[sql]: {len(pairs)} rows")
+        return pairs
+    kind = after[0].kind
+    pool = max(top.n * 20, 200) if kind == "diverse" else max(top.n * 40, 500)
+    pairs = ctx.store.top(Top(pool, base))
+    scope = Scope(ids=[i for i, _ in pairs], scores=np.array([s for _, s in pairs], dtype=np.float64))
+    for selector in after:
+        scope = (mmr_core(scope, top.n, selector.arg, ctx) if selector.kind == "diverse"
+                 else dedup_core(scope, top.n, selector.arg, ctx))
+    ctx.materializations = 1
+    ctx.signal_by_id = {}
+    return list(zip(scope.ids, scope.scores.tolist()))
+
+
 def run_chain(top, ctx: Ctx):
     """General codegen. Returns [(id, score)] top-n; stashes per-id signal on ctx. Threads one Scope through
     mask → score_all → weights → selection. matmul_rows reflects the scored
@@ -291,6 +341,9 @@ def run_chain(top, ctx: Ctx):
         ctx.materializations = 1
         _stash_signal(scope, ctx)
         return list(zip(scope.ids, scope.scores.tolist()))
+
+    if ctx.store is not None:
+        return _run_chain_sql(top, ctx)
 
     # query first (PRF barriers may run inner plans), then mask (pushdown), then
     # score the subset, then weights, then select.
@@ -314,18 +367,18 @@ def run_chain(top, ctx: Ctx):
     return list(zip(scope.ids, scope.scores.tolist()))
 
 
-def run(top, embed_fn, E, ids, db, contract=None):
+def run(top, embed_fn, E, ids, db, contract=None, store=None):
     """Convenience entry for the plugin: build a Ctx and run the chain.
     Returns [(id, score)]. Raises NotImplementedError for diverse/dedup (Phase 3),
     which the caller routes to the legacy lower.run path."""
-    ctx = Ctx(embed_fn=embed_fn, E=E, ids=ids, db=db, contract=contract)
+    ctx = Ctx(embed_fn=embed_fn, E=E, ids=ids, db=db, contract=contract, store=store)
     return run_chain(top, ctx)
 
 
-def run_records(top, embed_fn, E, ids, db, contract=None):
+def run_records(top, embed_fn, E, ids, db, contract=None, store=None):
     """Surface entry: run the chain, return (pairs, signal_by_id). pairs are the
     usual (id, score) 2-tuples; signal_by_id maps id -> corpus-null z over the FINAL
     result set (empty when no cosine scorer ran — kw/fuse/pure-transform)."""
-    ctx = Ctx(embed_fn=embed_fn, E=E, ids=ids, db=db, contract=contract)
+    ctx = Ctx(embed_fn=embed_fn, E=E, ids=ids, db=db, contract=contract, store=store)
     pairs = run_chain(top, ctx)
     return pairs, (ctx.signal_by_id or {})
