@@ -3,7 +3,8 @@
 Reach the embedder and the cell's normalized embedding matrix `E` from outside
 the vec_ops closure, compose an ARBITRARY query vector `q`, and score `E @ q`.
 
-We reuse vec_ops's warm, row-normalized VectorCache and identical query embedder.
+On a serving host the planner scores in SQL through flex's Store; this file gives
+the NumPy runtime its query embedder, and its matrix only on a connection without sqlite-vec.
 A single normalized primitive therefore produces the same cosine ranking. A
 linear composition retains its magnitude and is scored by raw inner product;
 that is the score-preserving semantics vec_ops's always-normalized query path
@@ -23,41 +24,6 @@ from score_semantics import compose_query, normalize_primitive, score_inner_prod
 _QUERY_PREFIX = "search_query: "   # must match register_vec_ops's embed_query lambda
 
 
-def cell_engine(name: str):
-    """Return (db, embed_fn, E, ids) for a cell, reusing vec_ops's warm cache.
-
-    - db: open connection with vec_ops registered (the oracle for round-trip tests)
-    - embed_fn(text) -> np.ndarray: normalized query vector, vec_ops's prefix
-    - E: (N, d) normalized matrix — the same object vec_ops scores against
-    - ids: list[str] aligned with E rows
-    """
-    from flex.retrieve.execute import open_cell_for_query, _cache_state
-    from flex.engine import _query_embedder_for
-
-    db = open_cell_for_query(name)            # warms _cache_state[name], registers UDF
-    state = _cache_state.get(name)
-    if not state or "_raw_chunks" not in state.get("caches", {}):
-        raise RuntimeError(
-            f"no warm VectorCache for '{name}' — cell has no embeddings? "
-            f"(algebra engine needs an embedded cell)")
-    cache = state["caches"]["_raw_chunks"]
-    if cache.matrix is None or not cache.ids:
-        raise RuntimeError(f"VectorCache for '{name}' is empty")
-
-    embed_query, _ = _query_embedder_for(
-        state.get("model"), state.get("serve_dim")
-    )
-
-    def embed_fn(text: str) -> np.ndarray:
-        # Resolve through the cell's model tag and serve dimension. The global
-        # default can be a different vector space for legacy or int8-tagged cells.
-        v = np.asarray(embed_query(text), dtype=np.float32).reshape(-1)
-        n = np.linalg.norm(v)
-        return v / n if n else v
-
-    return db, embed_fn, cache.matrix, cache.ids
-
-
 _db_cache: dict = {}   # db file path -> (E, ids), built once per process
 
 
@@ -71,30 +37,24 @@ def cell_engine_from_db(db):
             path = row[2]
             break
 
-    # Inside a serving process the host already holds this database's warm,
-    # refreshed matrix. Score against that one: a private load here would run on
-    # the query thread, duplicate the vectors, and never see a refresh.
-    warm = None
-    try:
-        from flex.retrieve.vec_ops import warm_cache_for
-        warm = warm_cache_for(db)
-    except ImportError:
-        pass
-
-    if warm is not None:
-        E, ids = warm.matrix, warm.ids
-    elif path and path in _db_cache:
+    # Only a connection without sqlite-vec comes here (standalone research use):
+    # on a serving host the planner scores in SQL through flex's Store and holds
+    # no matrix. The cell's own embeddings are read once, at serving width.
+    if path and path in _db_cache:
         E, ids = _db_cache[path]
     else:
         from flex.retrieve.embeddings import _serve_dim
-        from flex.retrieve.vec_ops import VectorCache
         serve_dim = int(_serve_dim(db) or 128)
-        c = VectorCache().load_from_db(
-            db, "_raw_chunks", "embedding", "id", serve_dim=serve_dim
-        )
-        if c.matrix is None or not c.ids:
+        ids, rows = [], []
+        for identity, blob in db.execute(
+                "SELECT id, embedding FROM _raw_chunks WHERE embedding IS NOT NULL AND length(embedding) >= ?",
+                (4 * serve_dim,)):
+            ids.append(identity)
+            rows.append(np.frombuffer(blob, dtype=np.float32, count=serve_dim))
+        if not ids:
             raise RuntimeError("no embeddings in this cell (algebra engine needs an embedded cell)")
-        E, ids = c.matrix, c.ids
+        E = np.stack(rows).astype(np.float32)
+        E /= np.clip(np.linalg.norm(E, axis=1, keepdims=True), 1e-12, None)
         if path:
             _db_cache[path] = (E, ids)
 

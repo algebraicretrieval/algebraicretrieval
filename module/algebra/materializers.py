@@ -149,64 +149,10 @@ def _mask_idsql(preds, db) -> str:
     return " INTERSECT ".join(f"SELECT id FROM ({_pred_idsql(p, db)})" for p in preds)
 
 
-def _host_lengths(ctx: Ctx):
-    """The serving host's text-length array aligned with ctx.ids, or None."""
-    try:
-        from flex.retrieve.vec_ops import warm_cache_for
-        warm = warm_cache_for(ctx.db)
-    except Exception:
-        return None
-    if warm is None or warm.ids is not ctx.ids:
-        return None
-    lengths = getattr(warm, "content_lengths", None)
-    if lengths is None or len(lengths) != len(ctx.ids):
-        return None
-    return lengths
-
-
-# Rows whose length the host does not know yet are checked in SQL, by id. Past
-# this many, the whole mask goes back to SQL instead.
-_UNKNOWN_LENGTH_LOOKUP_MAX = 5000
-
-
-def _keep_long_enough(keep, source_ids, need: int, lengths, ctx: Ctx):
-    """Of the kept positions, those whose text is at least `need` characters."""
-    if not keep:
-        return keep
-    rows = np.fromiter((ctx.id_to_idx.get(source_ids[i], -1) for i in keep),
-                       dtype=np.int64, count=len(keep))
-    known = np.where(rows >= 0, lengths[np.maximum(rows, 0)], -1)
-    passed = known >= need
-    unknown = np.flatnonzero(known < 0)
-    if len(unknown) > _UNKNOWN_LENGTH_LOOKUP_MAX:
-        ids = {str(r[0]) for r in ctx.db.execute(
-            f"SELECT id FROM _raw_chunks WHERE length(content) >= {int(need)}")}
-        return [i for i in keep if source_ids[i] in ids]
-    for start in range(0, len(unknown), 900):
-        part = unknown[start:start + 900]
-        wanted = [source_ids[keep[int(k)]] for k in part]
-        marks = ",".join("?" for _ in wanted)
-        found = {str(r[0]) for r in ctx.db.execute(
-            f"SELECT id FROM _raw_chunks WHERE id IN ({marks}) AND length(content) >= {int(need)}",
-            wanted)}
-        for k, identity in zip(part, wanted):
-            if identity in found:
-                passed[int(k)] = True
-    return [keep[int(k)] for k in np.flatnonzero(passed)]
-
-
 def mask_core(scope: Scope, preds, ctx: Ctx) -> Scope:
     """SQL backend: native and contract id-sets, intersected with incoming scope."""
     contract_preds = [predicate for predicate in preds if predicate[0] == "contract"]
     native_preds = [predicate for predicate in preds if predicate[0] != "contract"]
-    # minlen from the serving host's cached text lengths, when it has them: the
-    # same ids as `length(content) >= n`, without reading message bodies.
-    minlen_need, host_lengths = None, None
-    if any(predicate[0] == "minlen" for predicate in native_preds):
-        host_lengths = _host_lengths(ctx)
-        if host_lengths is not None:
-            minlen_need = max(int(p[1]) for p in native_preds if p[0] == "minlen")
-            native_preds = [p for p in native_preds if p[0] != "minlen"]
     sets = []
     if native_preds:
         sql = _mask_idsql(native_preds, ctx.db)
@@ -218,8 +164,6 @@ def mask_core(scope: Scope, preds, ctx: Ctx) -> Scope:
     allowed = set(ctx.ids) if not sets else set.intersection(*sets)
     source_ids = ctx.ids if scope.ids is None else scope.ids
     keep = [index for index, identity in enumerate(source_ids) if identity in allowed]
-    if minlen_need is not None:
-        keep = _keep_long_enough(keep, source_ids, minlen_need, host_lengths, ctx)
     ids = [source_ids[index] for index in keep]
     scores = scope.scores[keep] if scope.scores is not None else None
     signal = scope.signal[keep] if scope.signal is not None else None
@@ -305,38 +249,8 @@ SCORE_ALL_DESC = OpDesc(substrate="numpy", barrier=False, consumes_score=False)
 _TS_CACHE: dict = {}
 
 
-class _HostTimes:
-    """Source times read from the serving host's warm cache: `.get(id, default)`
-    over its id index and aligned timestamp array. Nothing is copied or memoized,
-    so a refreshed cache is seen at once."""
-
-    def __init__(self, index, stamps):
-        self.index, self.stamps = index, stamps
-
-    def get(self, key, default=0.0):
-        position = self.index.get(key)
-        if position is None:
-            return default
-        value = float(self.stamps[position])
-        return value if value == value else default
-
-
-def _host_times(db, ids):
-    try:
-        from flex.retrieve.vec_ops import warm_cache_for
-        warm = warm_cache_for(db)
-    except Exception:
-        return None
-    if warm is None or warm.ids is not ids or warm.timestamps is None:
-        return None
-    return _HostTimes(warm._id_to_idx, warm.timestamps)
-
-
 def _timestamps(ctx: Ctx) -> dict:
     """{id: epoch_seconds} from _raw_chunks, memoized per cell connection."""
-    host = _host_times(ctx.db, ctx.ids)
-    if host is not None:
-        return host
     path = None
     for r in ctx.db.execute("PRAGMA database_list").fetchall():
         if r[1] == "main":

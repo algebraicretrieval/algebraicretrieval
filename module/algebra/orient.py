@@ -128,7 +128,7 @@ def orient_rows(db) -> list:
     # ── scores (which scoring substrates are populated) ──
     serve_dim = _meta_value(db, "vec:serve_dim")
     dim_label = f", {serve_dim}d" if serve_dim is not None else ""
-    add("score", "similar(text)", f"unit primitive → cosine-equivalent inner product; composed q keeps magnitude (warm VectorCache{dim_label})", "ok")
+    add("score", "similar(text)", f"unit primitive → cosine-equivalent inner product; composed q keeps magnitude (scored in SQL through flex's Store{dim_label})", "ok")
     add("score", "kw(text)", "FTS5/BM25", "ok" if _has(db, "chunks_fts") else "inert (no chunks_fts)")
     add("score", "centroid(top(..)|<mask>)", "PRF / set centroid", "ok")
     if _has(db, "_types_resolved"):
