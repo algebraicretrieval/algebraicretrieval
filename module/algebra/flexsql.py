@@ -50,6 +50,16 @@ def _vectors(context):
     The derived vector database holds one table per embedded source. A database
     without a table there is scored from its own stored embeddings.
     """
+    own = context.schema_names(Path(context.database)) if context.database is not None and str(context.database) != ":memory:" else set()
+    if {"_srv", "_srv_ids", "_srv_i8", "_srv_meta"} <= own:
+        # The database keeps its own serving tables: nothing outside it is read, scoped or not.
+        ids = 'main."_srv_ids"'
+        return 'main."_srv"', "vectors inside the database", [], {
+            "codes": (ids, 'main."_srv_i8"') if CODES else None,
+            "windows": 'main."_srv_win"' if "_srv_win" in own else None,
+            "fresh": (ids, "SELECT CAST(value AS INTEGER) FROM main._srv_meta WHERE key = '_srv:generation'"),
+            "times": ids,
+        }
     table = (context.name or "").replace("-", "_")
     derived = next(
         (Path(path) for name, path, active in context.registry_rows()

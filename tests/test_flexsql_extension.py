@@ -149,6 +149,26 @@ class LauncherTests(unittest.TestCase):
         for left, right in zip(stored, derived):
             self.assertAlmostEqual(left["score"], right["score"], places=5)
 
+    def test_tables_kept_inside_the_database_are_read_without_the_derived_file(self) -> None:
+        with sqlite3.connect(self.target) as connection:
+            connection.execute("CREATE TABLE _srv(id TEXT PRIMARY KEY, v BLOB NOT NULL)")
+            connection.execute("CREATE TABLE _srv_ids(n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid INTEGER, ts INTEGER)")
+            connection.execute("CREATE TABLE _srv_i8(n INTEGER PRIMARY KEY, q BLOB NOT NULL)")
+            connection.execute("CREATE TABLE _srv_win(id TEXT NOT NULL, w INTEGER NOT NULL, v BLOB NOT NULL, PRIMARY KEY (id, w)) WITHOUT ROWID")
+            connection.execute("CREATE TABLE _srv_meta(key TEXT PRIMARY KEY, value TEXT)")
+            connection.execute("CREATE TABLE _vector_changes(relation TEXT, rid INTEGER, generation INTEGER)")
+            connection.execute("INSERT INTO _srv_meta VALUES ('_srv:generation', '0')")
+            for n, (identity, _, timestamp, vector, _) in enumerate(ROWS, 1):
+                connection.execute("INSERT INTO _srv VALUES(?,?)", (identity, vector))
+                connection.execute("INSERT INTO _srv_ids VALUES(?,?,?,?)", (n, identity, n, timestamp))
+        # No derived vector file exists and the call is scoped to this database alone.
+        program = "algebra('top(3, similar(alpha))')"
+        scoped = self.rows(f"SELECT id FROM {program}", FLEXSQL_DATABASES="test-db", FLEXSQL_ALGEBRA_CODES="0")
+        self.assertEqual(len(scoped), 3)
+        explained = self.rows("algebra('explain top(3, similar(alpha))')", FLEXSQL_DATABASES="test-db", FLEXSQL_ALGEBRA_CODES="0")
+        self.assertIn('"_srv"', explained[0]["sql"])
+        self.assertNotIn("v256", explained[0]["sql"])
+
     def test_mask_restricts_support_before_scoring(self) -> None:
         rows = self.rows("algebra('top(4, type(user_prompt) ▷ centroid(c))')")
         self.assertEqual([r["id"] for r in rows], ["b", "a", "d"])
